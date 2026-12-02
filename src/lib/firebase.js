@@ -269,13 +269,25 @@ export const getTrendingClips = async (limitCount = 20) => {
 };
 
 export const getLatestPublicClips = async () => {
-  const snapshot = await getDocs(query(
-    collection(db, 'clips'),
-    where('isPublic', '==', true),
-    orderBy('createdAt', 'desc'),
-    limit(15)
-  ));
-  return snapshot.docs.map(entry => ({ ...entry.data(), id: entry.id }));
+  const clips = collection(db, 'clips');
+  const publicOnly = where('isPublic', '==', true);
+  const pageSize = 15;
+  const readClip = entry => ({ ...entry.data(), id: entry.id });
+
+  try {
+    const snapshot = await getDocs(query(clips, publicOnly, orderBy('createdAt', 'desc'), limit(pageSize)));
+    return snapshot.docs.map(readClip);
+  } catch (error) {
+    if (error.code !== 'failed-precondition') throw error;
+
+    // A limit before sorting could miss newer uploads while the composite index is unavailable.
+    const snapshot = await getDocs(query(clips, publicOnly));
+    return snapshot.docs.map(readClip)
+      .filter(clip => typeof clip.createdAt?.seconds === 'number')
+      .sort((a, b) => b.createdAt.seconds - a.createdAt.seconds
+        || b.createdAt.nanoseconds - a.createdAt.nanoseconds)
+      .slice(0, pageSize);
+  }
 };
 
 // PAYMENTS

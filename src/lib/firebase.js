@@ -1,7 +1,7 @@
 // lib/firebase.js
 import { getClientFirebaseApp } from './firebaseClient';
 import { getAuth, sendEmailVerification } from 'firebase/auth';
-import { getFirestore, doc, setDoc, getDoc, updateDoc, collection, query, where, getDocs, orderBy, limit, onSnapshot, startAfter } from 'firebase/firestore';
+import { getFirestore, doc, setDoc, getDoc, updateDoc, collection, query, where, getDocs, orderBy, limit, onSnapshot } from 'firebase/firestore';
 import { 
   signInWithEmailAndPassword, 
   createUserWithEmailAndPassword,
@@ -268,55 +268,14 @@ export const getTrendingClips = async (limitCount = 20) => {
   }));
 };
 
-export const getClipsPage = async (limitCount = 15, lastVisibleDoc = null) => {
-  try {
-    const sevenDaysAgo = new Date(Date.now() - (168 * 60 * 60 * 1000));
-    const constraints = [where('isPublic', '==', true), where('createdAt', '>=', sevenDaysAgo), orderBy('createdAt', 'desc'), limit(limitCount)];
-    if (lastVisibleDoc) {
-      constraints.splice(3, 0, startAfter(lastVisibleDoc));
-    }
-
-    const q = query(collection(db, 'clips'), ...constraints);
-    const snapshot = await getDocs(q);
-    const clips = snapshot.docs.map(entry => ({
-      id: entry.id,
-      ...entry.data()
-    }));
-
-    return {
-      clips,
-      lastVisibleDoc: snapshot.docs[snapshot.docs.length - 1] || null,
-      hasMore: snapshot.docs.length === limitCount
-    };
-  } catch (error) {
-    console.error('Clip pagination error:', error.code, error.message);
-    if (error.code === 'failed-precondition') {
-      // Composite index not ready — fall back to simple public-clip query (single-field index)
-      try {
-        const snap = await getDocs(query(collection(db, 'clips'), where('isPublic', '==', true), limit(200)));
-        const cutoff = Date.now() - (168 * 60 * 60 * 1000);
-        const clips = snap.docs
-          .map(entry => ({ id: entry.id, ...entry.data() }))
-          .filter(clip => (clip.createdAt?.toMillis?.() || ((clip.createdAt?.seconds || 0) * 1000)) >= cutoff)
-          .sort((a, b) => (b.createdAt?.toMillis?.() || ((b.createdAt?.seconds || 0) * 1000)) - (a.createdAt?.toMillis?.() || ((a.createdAt?.seconds || 0) * 1000)))
-          .slice(0, limitCount);
-        return {
-          clips,
-          lastVisibleDoc: null,
-          hasMore: false,
-          error: 'failed-precondition'
-        };
-      } catch (fallbackError) {
-        console.error('Fallback clip query failed:', fallbackError);
-      }
-    }
-    return {
-      clips: [],
-      lastVisibleDoc: null,
-      hasMore: false,
-      error: error.code || 'unknown'
-    };
-  }
+export const getLatestPublicClips = async () => {
+  const snapshot = await getDocs(query(
+    collection(db, 'clips'),
+    where('isPublic', '==', true),
+    orderBy('createdAt', 'desc'),
+    limit(15)
+  ));
+  return snapshot.docs.map(entry => ({ ...entry.data(), id: entry.id }));
 };
 
 // PAYMENTS

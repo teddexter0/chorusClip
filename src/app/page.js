@@ -78,9 +78,9 @@ const [expandedPlaylistId, setExpandedPlaylistId] = useState(null);
 const [themeMode, setThemeMode] = useState('classic');
 const [pendingAction, setPendingAction] = useState(null);
 const [clipSearchQuery, setClipSearchQuery] = useState('');
-const [searchablePublicClips, setSearchablePublicClips] = useState([]);
-const [feedSearchLoading, setFeedSearchLoading] = useState(false);
-const [searchHighlight, setSearchHighlight] = useState(null); // { id } of the matched clip card
+const [searchablePublicClips, setSearchablePublicClips] = useState(null);
+const [feedSearchError, setFeedSearchError] = useState(false);
+const [publicSearchRevision, setPublicSearchRevision] = useState(0);
 const [playlistSearchQuery, setPlaylistSearchQuery] = useState('');
 const [queueEditMode, setQueueEditMode] = useState(false);
 const [globalLoading, setGlobalLoading] = useState(false);
@@ -139,18 +139,14 @@ const [selectedSection, setSelectedSection] = useState(null); // focused desktop
 const [leaderboard, setLeaderboard] = useState([]);
 const [leaderboardSort, setLeaderboardSort] = useState('plays');
 const [clips, setClips] = useState([]);
-const [feedCursor, setFeedCursor] = useState(null);
-const [feedHasMore, setFeedHasMore] = useState(true);
-const [feedLoading, setFeedLoading] = useState(false);
+const [feedLoading, setFeedLoading] = useState(true);
+const [feedError, setFeedError] = useState(false);
 const [discoveryLoading, setDiscoveryLoading] = useState(true);
 const [artistsLoading, setArtistsLoading] = useState(true);
 const [trendingByPlays, setTrendingByPlays] = useState([]);
 const [topArtists, setTopArtists] = useState([]);
 
 // Accordion open states for discovery sections
-const [feedExpanded, setFeedExpanded] = useState(false);
-const [feedPage, setFeedPage] = useState(1);
-const FEED_PAGE_SIZE = 8;
 const [feedSort, setFeedSort] = useState('latest');
 const [leaderboardExpanded, setLeaderboardExpanded] = useState(false);
 const [artistsExpanded, setArtistsExpanded] = useState(false);
@@ -290,6 +286,8 @@ const loadTrendingData = async () => {
   try {
     const { getTrendingClipsByPlays } = await import('../lib/firebase');
     setTrendingByPlays(await getTrendingClipsByPlays(5));
+  } catch (error) {
+    console.error('Most played clips failed to load:', error);
   } finally {
     setDiscoveryLoading(false);
   }
@@ -318,6 +316,7 @@ const loadTrendingData = async () => {
   const durationsRef = useRef({});
   const loadedViewsRef = useRef(new Set());
   const activeView = desktop === null ? null : desktop ? desktopView : mobileTab;
+  const viewingClips = ['feed', 'clips'].includes(activeView);
   const studioStandby = activeView === 'create' || draftActive || !!pendingDraft;
   studioRef.current = studioStandby || draftRef.current;
   // Refs mirror the loop-tracking state so setInterval callbacks always read fresh values
@@ -336,7 +335,7 @@ const loadTrendingData = async () => {
   const currentPlaylistPlayerRef = useRef(null);
   const standaloneLoopRef = useRef(false);
   const playCreditRef = useRef(null);
-  const indexHintShownRef = useRef(false);
+  const latestClipsRequestRef = useRef(0);
   const lastTrackingTimeRef = useRef(null);
 
   // Keep refs in sync with state so setInterval callbacks always see current values
@@ -362,6 +361,7 @@ const loadTrendingData = async () => {
         : clip
     );
     setClips(prev => prev.map(applyDelta));
+    setSearchablePublicClips(prev => prev?.map(applyDelta) ?? null);
     setMyClips(prev => prev.map(applyDelta));
     setTrendingByPlays(prev => {
       const updated = prev.map(applyDelta);
@@ -422,7 +422,6 @@ const loadTrendingData = async () => {
       loadedViewsRef.current.add(key);
       load();
     };
-    if (['feed', 'clips'].includes(activeView)) runOnce('clips', loadTrendingClips);
     if (activeView === 'playlists' || (activeView === 'feed' && feedPlaylistsVisible)) {
       runOnce('playlists', loadPublicPlaylists);
     }
@@ -560,27 +559,34 @@ const loadTrendingData = async () => {
     return () => { cancelled = true; };
   }, [user?.uid, activeView]);
 
-  const searchRequestRef = useRef(null);
-  const searching = Boolean(clipSearchQuery.trim());
   useEffect(() => {
-    if (!searching || searchablePublicClips.length) return;
+    if (viewingClips) loadLatestClips();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [viewingClips]);
+
+  const searchQuery = clipSearchQuery.trim();
+  const searching = Boolean(searchQuery);
+  const feedSearchLoading = searching && searchablePublicClips === null && !feedSearchError;
+  useEffect(() => {
+    if (!searching || !viewingClips) {
+      setSearchablePublicClips(null);
+      setFeedSearchError(false);
+      return;
+    }
+
     let cancelled = false;
-    setFeedSearchLoading(true);
     const timer = window.setTimeout(async () => {
       try {
-        searchRequestRef.current ||= import('../lib/firebase')
-          .then(({ getPublicClipsForSearch }) => getPublicClipsForSearch(200));
-        const results = await searchRequestRef.current;
+        const { getPublicClipsForSearch } = await import('../lib/firebase');
+        const results = await getPublicClipsForSearch();
         if (!cancelled) setSearchablePublicClips(results);
       } catch (error) {
-        searchRequestRef.current = null;
         console.error('Feed search failed:', error);
-      } finally {
-        if (!cancelled) setFeedSearchLoading(false);
+        if (!cancelled) setFeedSearchError(true);
       }
     }, 180);
-    return () => { cancelled = true; clearTimeout(timer); setFeedSearchLoading(false); };
-  }, [searching, searchablePublicClips.length]);
+    return () => { cancelled = true; clearTimeout(timer); };
+  }, [searching, viewingClips, publicSearchRevision]);
 
   useEffect(() => {
     if (!topArtists.length) return;
@@ -690,48 +696,33 @@ const handleThemeToggle = async () => {
     setIsPlayingPlaylist(false);
   }, [user?.uid]);
 
-  const loadTrendingClips = async () => {
+  const loadLatestClips = async () => {
+    const request = ++latestClipsRequestRef.current;
     setFeedLoading(true);
+    setFeedError(false);
     try {
-      const { getClipsPage } = await import('../lib/firebase');
-      const firstPage = await getClipsPage(FEED_PAGE_SIZE);
-      setClips(firstPage.clips);
-      setFeedCursor(firstPage.lastVisibleDoc);
-      setFeedHasMore(firstPage.hasMore);
-      setFeedPage(1);
-      if (firstPage.error === 'failed-precondition' && !indexHintShownRef.current) {
-        indexHintShownRef.current = true;
-        console.warn('Feed index still building — using fallback public-clip ordering', firstPage.error);
-        showNotification('Feed showing quickly — Firestore index still building. Clips may be in simple order for now.', 'info');
-      }
+      const { getLatestPublicClips } = await import('../lib/firebase');
+      const latestClips = await getLatestPublicClips();
+      if (request === latestClipsRequestRef.current) setClips(latestClips);
     } catch (error) {
-      console.log('Using demo clips');
-      setClips([]);
-      setFeedCursor(null);
-      setFeedHasMore(false);
-      setFeedPage(1);
+      console.error('Latest clips failed to load:', error);
+      if (request === latestClipsRequestRef.current) setFeedError(true);
     } finally {
-      setFeedLoading(false);
+      if (request === latestClipsRequestRef.current) setFeedLoading(false);
     }
   };
 
-  const loadMoreClips = async () => {
-    if (feedLoading || !feedHasMore) return;
+  const reloadPublicSearch = () => {
+    setSearchablePublicClips(null);
+    setFeedSearchError(false);
+    setPublicSearchRevision(value => value + 1);
+  };
 
-    setFeedLoading(true);
-    try {
-      const { getClipsPage } = await import('../lib/firebase');
-      const nextPage = await getClipsPage(FEED_PAGE_SIZE, feedCursor);
-      setClips(prev => [...prev, ...nextPage.clips]);
-      setFeedCursor(nextPage.lastVisibleDoc);
-      setFeedHasMore(nextPage.hasMore);
-      setFeedPage(prev => prev + 1);
-    } catch (error) {
-      console.error('Failed to load older clips:', error);
-      showNotification('Could not load older clips right now', 'error');
-    } finally {
-      setFeedLoading(false);
-    }
+  const refreshPublicClipLists = (clipId) => {
+    setClips(previous => previous.filter(clip => clip.id !== clipId));
+    setTrendingByPlays(previous => previous.filter(clip => clip.id !== clipId));
+    reloadPublicSearch();
+    return Promise.all([loadLatestClips(), loadTrendingData()]);
   };
 
   const loadLeaderboard = async () => {
@@ -2288,6 +2279,7 @@ const startTimeTracking = () => {
     }
     
     await deleteDoc(doc(db, 'clips', clipId));
+    if (clipData.isPublic === true) await refreshPublicClipLists(clipId);
     showNotification('🗑️ Clip deleted!', 'success');
   } catch (error) {
     console.error('Delete error:', error);
@@ -2374,6 +2366,7 @@ const handleClipVisibilityChange = async (clip) => {
 
     const updatedAt = new Date();
     await updateDoc(doc(db, 'clips', clip.id), { isPublic: makePublic, updatedAt });
+    const refreshClips = refreshPublicClipLists(makePublic ? null : clip.id);
     const affectedPlaylists = playlists
       .filter(playlist => (playlist.clips || []).some(item => item.id === clip.id))
       .map(playlist => ({
@@ -2387,10 +2380,7 @@ const handleClipVisibilityChange = async (clip) => {
     setPlaylists(prev => prev.map(playlist => affectedById.get(playlist.id) || playlist));
     setManagingPlaylist(prev => prev ? (affectedById.get(prev.id) || prev) : null);
     setMyClips(prev => prev.map(item => item.id === clip.id ? { ...item, isPublic: makePublic, updatedAt } : item));
-    setClips(prev => prev.filter(item => item.id !== clip.id || makePublic).map(item =>
-      item.id === clip.id ? { ...item, isPublic: makePublic } : item
-    ));
-    await Promise.all([loadTrendingClips(), loadTrendingData(), loadPublicPlaylists()]);
+    await Promise.all([refreshClips, loadPublicPlaylists()]);
 
     showNotification(
       makePublic
@@ -2615,30 +2605,13 @@ const publicPlaylistShowcase = buildPublicPlaylistShowcase(publicPlaylists);
     .map(playlist => ({ ...playlist, runtimeSeconds: getPlaylistRuntime(playlist) }));
   const feedIsMostPlayed = feedSort === 'most-played';
 
-  const triggerClipSearchHighlight = (query) => {
-    if (!query || !query.trim()) { setSearchHighlight(null); return; }
-    const q = query.trim().toLowerCase();
-    const match = clips.find(c =>
-      (c.title || '').toLowerCase().includes(q) ||
-      (c.artist || '').toLowerCase().includes(q)
-    ) || clips.find(c => fuzzyMatch(q, c));
-    if (match) setSearchHighlight({ id: match.id, tick: Date.now() });
-    else setSearchHighlight(null);
-  };
-
-  useEffect(() => {
-    if (!searchHighlight) return;
-    const timeout = setTimeout(() => setSearchHighlight(null), 2000);
-    return () => clearTimeout(timeout);
-  }, [searchHighlight]);
-  const filteredClips = clipSearchQuery
-    ? (searchablePublicClips.length > 0 ? searchablePublicClips : clips).filter(c => fuzzyMatch(clipSearchQuery, c))
-    : clips;
-  const topPlayCounts = [...clips].sort((a,b)=>(b.plays||0)-(a.plays||0)).slice(0,3).map(c=>c.id);
-  const visibleFeedClips = feedIsMostPlayed
-    ? trendingByPlays.slice(0, 5)
-    : (feedExpanded ? filteredClips.slice(0, feedPage * FEED_PAGE_SIZE) : filteredClips.slice(0, 5));
-  const networkClips = feedIsMostPlayed ? trendingByPlays : filteredClips;
+  const visibleFeedClips = searching
+    ? (searchablePublicClips ?? []).filter(clip => fuzzyMatch(searchQuery, clip))
+    : feedIsMostPlayed ? trendingByPlays : clips;
+  const clipResultsLoading = searching ? feedSearchLoading
+    : feedIsMostPlayed ? discoveryLoading : feedLoading && clips.length === 0;
+  const clipResultsError = searching ? feedSearchError : !feedIsMostPlayed && feedError;
+  const topPlayCounts = [...clips].sort((a, b) => getClipPlayCount(b) - getClipPlayCount(a)).slice(0, 3).map(clip => clip.id);
 
   const topProfileClips = [...myClips]
     .sort((a, b) => getClipPlayCount(b) - getClipPlayCount(a))
@@ -2692,7 +2665,6 @@ const publicPlaylistShowcase = buildPublicPlaylistShowcase(publicPlaylists);
   }, [sharedPlaylist]);
 
   const combinedQueueItems = buildCombinedQueue();
-  const viewingClips = ['feed', 'clips'].includes(activeView);
   const loadingLabel = [
     [pendingAction === 'post', 'Posting clip…'],
     [playbackPhase === 'buffering', 'Buffering playback…'],
@@ -2704,7 +2676,7 @@ const publicPlaylistShowcase = buildPublicPlaylistShowcase(publicPlaylists);
     [needsLibrary && libraryLoading, 'Loading your clips…'],
     [needsOwnedPlaylists && ownedPlaylistsLoading, 'Loading your playlists…'],
     [viewingClips && feedSearchLoading, 'Searching clips…'],
-    [viewingClips && (feedLoading || (feedSort === 'most-played' && discoveryLoading)), 'Loading clips…'],
+    [viewingClips && !searching && clipResultsLoading, 'Loading clips…'],
     [(activeView === 'playlists' || (activeView === 'feed' && feedPlaylistsVisible)) && publicPlaylistsLoading, 'Loading public playlists…'],
     [(activeView === 'community' || (activeView === 'feed' && artistsExpanded)) && artistsLoading, 'Loading artists…']
   ].find(([pending]) => pending)?.[1];
@@ -4100,16 +4072,7 @@ className="btn-success flex-1 min-w-[200px] py-5 text-xl flex items-center justi
                 <input
                   type="text"
                   value={clipSearchQuery}
-                  onChange={e => {
-                    setClipSearchQuery(e.target.value);
-                    triggerClipSearchHighlight(e.target.value);
-                    if (e.target.value) {
-                      setFeedExpanded(true);
-                      setFeedPage(1);
-                    } else {
-                      setFeedExpanded(false);
-                    }
-                  }}
+                  onChange={e => setClipSearchQuery(e.target.value)}
                   placeholder="Search for creator, clip, or artist…"
                   className={`w-full pl-9 pr-8 py-2.5 bg-purple-900 bg-opacity-40 border rounded-xl text-sm text-white placeholder-purple-400 focus:outline-none transition ${clipSearchQuery ? 'border-yellow-300 ring-2 ring-yellow-400/70 shadow-[0_0_22px_rgba(250,204,21,0.45)]' : 'border-purple-700 focus:ring-2 focus:ring-purple-500'}`}
                 />
@@ -4117,41 +4080,31 @@ className="btn-success flex-1 min-w-[200px] py-5 text-xl flex items-center justi
                 <span className="absolute left-3 top-1/2 -translate-y-1/2 text-purple-400 text-sm pointer-events-none">🔍</span>
                 {clipSearchQuery && (
                   <button
-                    onClick={() => { setClipSearchQuery(''); setFeedExpanded(false); }}
+                    onClick={() => setClipSearchQuery('')}
                     className="absolute right-3 top-1/2 -translate-y-1/2 text-purple-400 hover:text-white text-xs w-5 h-5 flex items-center justify-center"
                     aria-label="Clear search"
                   >✕</button>
                 )}
               </div>
-              {clipSearchQuery && (
-                <p className="text-xs text-purple-400 mb-3 -mt-2">
-                  {feedSearchLoading
-                    ? 'Searching the full public clip catalogue…'
-                    : filteredClips.length === 0
-                    ? 'No clips found'
-                    : `${filteredClips.length} clip${filteredClips.length !== 1 ? 's' : ''} found`}
-                </p>
-              )}
-              <button
-                className="w-full flex justify-between items-center mb-4"
-                onClick={() => clipsViewMode !== 'map' && !feedIsMostPlayed && setFeedExpanded(v => !v)}
-              >
-                <h2 className="text-3xl font-black tracking-tight text-white">Trending Clips</h2>
-                <span className="flex items-center gap-2 text-purple-400 text-sm font-semibold">
-                  {clipsViewMode === 'map'
-                    ? `${Math.min(networkClips.length, 36)} mapped`
-                    : feedIsMostPlayed ? 'Top 5 played' : feedExpanded ? `${clips.length} loaded` : `${Math.min(clips.length, 5)} shown`}
-                  {!feedIsMostPlayed && clipsViewMode !== 'map' && (feedExpanded ? <ChevronUp size={20}/> : <ChevronDown size={20}/>)}
-                </span>
-              </button>
+              <div className="flex justify-between items-center gap-3 mb-4">
+                <h2 className="text-3xl font-black tracking-tight text-white">{searching ? 'Search results' : 'Public Clips'}</h2>
+                {!clipResultsLoading && !clipResultsError && (
+                  <span className="text-purple-400 text-sm font-semibold" aria-live="polite">
+                    {clipsViewMode === 'map'
+                      ? `${Math.min(visibleFeedClips.length, 36)} mapped`
+                      : `${visibleFeedClips.length} clip${visibleFeedClips.length === 1 ? '' : 's'}${searching ? ' found' : ''}`}
+                  </span>
+                )}
+              </div>
               <div className="flex flex-wrap gap-2 mb-4">
-                {[
+                {!searching && [
                   { key: 'latest', label: 'Latest uploads' },
                   { key: 'most-played', label: 'Most played' },
                 ].map(opt => (
                   <button
                     key={opt.key}
                     onClick={() => setFeedSort(opt.key)}
+                    aria-pressed={feedSort === opt.key}
                     className={`px-3 py-1.5 rounded-full text-xs font-bold transition border ${
                       feedSort === opt.key
                         ? 'bg-purple-600 border-purple-400 text-white'
@@ -4177,27 +4130,31 @@ className="btn-success flex-1 min-w-[200px] py-5 text-xl flex items-center justi
                   ><Share2 size={12} /> Map</button>
                 </div>
               </div>
-              <p className="text-xs text-purple-400 mb-4">
-                {feedIsMostPlayed ? 'Top 5 public clips by qualified play count. A play is counted once per playback after 50% of the clip, with a 3-second minimum and 15-second maximum.' : 'Latest means public uploads from the last 168 hours (7 days). A play is counted after 50% of a clip (minimum 3 seconds, maximum 15); replaying it can count again.'}
-              </p>
-              {discoveryLoading && feedIsMostPlayed ? (
+              {!searching && (
+                <p className="text-xs text-purple-400 mb-4">
+                  {feedIsMostPlayed
+                    ? 'Top 5 public clips by play count. A play counts once per playback after 50% of the clip, with a 3-second minimum and 15-second maximum.'
+                    : 'Up to 15 public uploads, newest first.'}
+                </p>
+              )}
+              {clipResultsLoading ? (
+                <p className="text-center py-12 text-purple-300" role="status">
+                  {searching ? 'Searching public clips…' : 'Loading public clips…'}
+                </p>
+              ) : clipResultsError ? (
                 <div className="text-center py-12 text-purple-300">
-                  <p className="text-xl mb-2">Loading clips...</p>
-                </div>
-              ) : feedLoading && clips.length === 0 ? (
-                <div className="text-center py-12 text-purple-300">
-                  <p className="text-xl mb-2">Loading clips...</p>
+                  <p>{searching ? 'Search is temporarily unavailable.' : 'Latest uploads could not be loaded.'}</p>
+                  <button type="button" className="mt-2 underline" onClick={searching ? reloadPublicSearch : loadLatestClips}>Try again</button>
                 </div>
               ) : visibleFeedClips.length === 0 ? (
-                <div className="text-center py-12 text-purple-300">
-                  <p className="text-xl mb-2">No clips yet!</p>
-                  <p className="text-base">Be the first to post a clip</p>
-                </div>
+                <p className="text-center py-12 text-purple-300">
+                  {searching ? 'No public clips match your search.' : 'No public clips yet.'}
+                </p>
               ) : (
                 <>
                 {clipsViewMode === 'map' ? (
                   <ClipNetworkView
-                    clips={networkClips}
+                    clips={visibleFeedClips}
                     onPlay={(clip) => handlePlayClip(clip.id, clip.youtubeVideoId, clip)}
                     onEdit={handleEditClipInStudio}
                   />
@@ -4212,7 +4169,7 @@ className="btn-success flex-1 min-w-[200px] py-5 text-xl flex items-center justi
                         draggable
                         onDragStart={(event) => handleClipQueueDragStart(event, clip)}
                         onDragEnd={handleClipQueueDragEnd}
-                        className={`relative rounded-2xl overflow-hidden border border-purple-700 border-opacity-40 hover:border-purple-500 transition group cursor-pointer md:cursor-grab md:active:cursor-grabbing ${clipSearchQuery ? 'feed-search-match' : searchHighlight?.id === clip.id ? 'animate-search-highlight' : ''}`}
+                        className={`relative rounded-2xl overflow-hidden border border-purple-700 border-opacity-40 hover:border-purple-500 transition group cursor-pointer md:cursor-grab md:active:cursor-grabbing ${searching ? 'feed-search-match' : ''}`}
                         onClick={() => handlePlayClip(clip.id, clip.youtubeVideoId, clip)}
                       >
                         {/* YouTube thumbnail */}
@@ -4286,7 +4243,7 @@ className="btn-success flex-1 min-w-[200px] py-5 text-xl flex items-center justi
                         draggable
                         onDragStart={(event) => handleClipQueueDragStart(event, clip)}
                         onDragEnd={handleClipQueueDragEnd}
-                        className={`bg-purple-900 bg-opacity-30 rounded-2xl p-5 hover:bg-opacity-50 transition border border-purple-700 border-opacity-30 ${clipSearchQuery ? 'feed-search-match' : searchHighlight?.id === clip.id ? 'animate-search-highlight' : ''}`}
+                        className={`bg-purple-900 bg-opacity-30 rounded-2xl p-5 hover:bg-opacity-50 transition border border-purple-700 border-opacity-30 ${searching ? 'feed-search-match' : ''}`}
                         role="article"
                         aria-label={`${clip.title} by ${clip.artist}`}
                       >
@@ -4459,38 +4416,6 @@ className="btn-success flex-1 min-w-[200px] py-5 text-xl flex items-center justi
                 </div>
                 )}
 
-                  {clipsViewMode !== 'map' && !feedIsMostPlayed && clips.length > 5 && (
-                    <div className="space-y-2">
-                      {!feedExpanded && (
-                        <button
-                          onClick={() => setFeedExpanded(true)}
-                          className="w-full py-3 bg-purple-800 bg-opacity-40 hover:bg-opacity-60 rounded-xl text-sm font-semibold transition flex items-center justify-center gap-2"
-                        >
-                          <ChevronDown size={16}/> Show {clips.length - 5} more clips
-                        </button>
-                      )}
-                      {feedExpanded && feedHasMore && (
-                        <button
-                          onClick={loadMoreClips}
-                          disabled={feedLoading}
-                          className="w-full py-3 bg-gradient-to-r from-purple-700 to-pink-700 rounded-xl text-sm font-semibold transition flex items-center justify-center gap-2 hover:shadow-lg disabled:opacity-60"
-                        >
-                          <ChevronDown size={16}/> {feedLoading ? 'Loading older clips...' : `Load ${FEED_PAGE_SIZE} older clips`}
-                        </button>
-                      )}
-                      {feedExpanded && !feedHasMore && clips.length > FEED_PAGE_SIZE && (
-                        <p className="text-center text-xs text-purple-500 py-1">You’ve reached the oldest loaded clip in the archive.</p>
-                      )}
-                      {feedExpanded && (
-                        <button
-                          onClick={() => { setFeedExpanded(false); setFeedPage(1); }}
-                          className="w-full py-3 bg-purple-800 bg-opacity-40 hover:bg-opacity-60 rounded-xl text-sm font-semibold transition flex items-center justify-center gap-2"
-                        >
-                          <ChevronUp size={16}/> Show less
-                        </button>
-                      )}
-                    </div>
-                  )}
                 </>
               )}
             </div>
